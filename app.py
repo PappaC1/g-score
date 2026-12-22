@@ -263,4 +263,200 @@ def parse_hollywood_lines(raw_text, odds_type):
                 parsed.append((h_team, a_team, oh, od, oa))
                 continue
 
-        m = re.match(
+        if " vs " in line.lower() and "(" in line and ")" in line:
+            left_part, right_part = re.split(r"\bvs\.?\b", line, maxsplit=1, flags=re.IGNORECASE)
+            h_match = re.search(r"^(.*?)\(([\d.]+)\)", left_part.strip())
+            a_match = re.search(r"^(.*?)\(([\d.]+)\)(.*)$", right_part.strip())
+            if h_match and a_match:
+                h_team = h_match.group(1).strip()
+                oh = float(h_match.group(2))
+                a_team = a_match.group(1).strip()
+                oa = float(a_match.group(2))
+                tail = a_match.group(3)
+                d_match = re.search(r"([\d.]+)", tail)
+                od_raw = float(d_match.group(1)) if d_match else None
+
+                if odds_type.startswith("South African"):
+                    oh += 1.0
+                    oa += 1.0
+                    od = (od_raw + 1.0) if od_raw is not None else round(max(3.10, (oh + oa) * 0.58), 2)
+                else:
+                    od = od_raw if od_raw is not None else round(max(3.10, (oh + oa) * 0.58), 2)
+
+                parsed.append((h_team, a_team, oh, od, oa))
+    return parsed
+
+def display_results(results):
+    if results.empty:
+        st.info("No analysable matches were found. Check that each match has home, draw and away odds.")
+        return
+    results = results.sort_values("Banker probability %", ascending=False).reset_index(drop=True)
+    results.insert(0, "Rank", np.arange(1, len(results) + 1))
+    st.subheader(f"Predictions ranked by Banker probability ({len(results)} matches)")
+    visible = results.drop(columns=["_score_matrix"], errors="ignore")
+    st.dataframe(visible, use_container_width=True, hide_index=True)
+    st.download_button(
+        "Download predictions as CSV",
+        data=visible.to_csv(index=False).encode("utf-8"),
+        file_name=f"football_predictions_{date.today().isoformat()}.csv",
+        mime="text/csv",
+    )
+    st.subheader("Strongest Banker shortlist")
+    cols = st.columns(3)
+    for idx, (_, row) in enumerate(results.head(3).iterrows()):
+        with cols[idx]:
+            st.metric(
+                f"#{int(row['Rank'])} Banker",
+                str(row["Banker"]),
+                f"{row['Banker probability %']}% market probability",
+            )
+            if "Competition" in row and row["Competition"]:
+                st.caption(str(row["Competition"]))
+            st.write(f"{row['Home team']} vs {row['Away team']}")
+            st.write(f"Punters' Pick: **{row['Punters\' Pick']}**")
+            st.write(f"Score: **{row['Top score']}** (Alt: {row['Second score']})")
+
+if source == "Upload Fixture Screenshot":
+    st.markdown("Upload a screenshot of your **Hollywoodbets Punters' Challenge** fixture list (collapsed list or expanded match card with Draw odds).")
+    img_odds_type = st.radio(
+        "Odds format shown in screenshot",
+        ["South African Fractional (e.g. 0.35, 2.75)", "European Decimal (e.g. 1.35, 3.75)"],
+        horizontal=True,
+        key="img_odds_fmt",
+    )
+    uploaded_img = st.file_uploader("Upload fixture screenshot (PNG, JPG, WEBP)", type=["png", "jpg", "jpeg", "webp"])
+
+    if uploaded_img is not None:
+        st.image(uploaded_img, caption="Uploaded fixture screenshot", use_container_width=True)
+        with st.spinner("Reading teams and odds from screenshot (first run downloads OCR model ~30s)..."):
+            try:
+                detected, debug_text = extract_fixtures_from_image(uploaded_img)
+                formatted_lines = [
+                    f"{h} ({oh:.2f}) vs {a} ({oa:.2f}) | {od:.2f}"
+                    for (h, a, oh, od, oa) in detected
+                ]
+
+                editable_text = st.text_area(
+                    "Review or edit detected fixtures (Format: Home (HomeOdds) vs Away (AwayOdds) | DrawOdds):",
+                    value="\n".join(formatted_lines) if formatted_lines else debug_text,
+                    height=200,
+                )
+
+                if st.button("Analyse Screenshot Fixtures", type="primary"):
+                    parsed_matches = parse_hollywood_lines(editable_text, img_odds_type)
+                    if not parsed_matches:
+                        st.warning("Adjust the lines above to: TEAM A (0.35) vs TEAM B (5.60) | 3.80 and click Analyse again.")
+                    else:
+                        analysed = [
+                            analyse_match(h, a, oh, od, oa)
+                            for (h, a, oh, od, oa) in parsed_matches
+                        ]
+                        display_results(pd.DataFrame(analysed))
+            except Exception as exc:
+                st.error(f"Could not read image: {exc}")
+
+elif source == "Hollywoodbets Quick-Paste (SA Odds)":
+    st.markdown(
+        "Paste fixtures directly from Hollywoodbets Punters' Challenge (including EFL Trophy, "
+        "Portugal Segunda Liga, or any worldwide match)."
+    )
+    odds_format = st.radio(
+        "Odds format entered",
+        ["South African Fractional (e.g. 0.35, 2.75)", "European Decimal (e.g. 1.35, 3.75)"],
+        horizontal=True,
+    )
+
+    sample_paste = (
+        "PORTO B (2.75) vs SPORTING B (0.85) | 2.50\n"
+        "BRAGA (0.40) vs VISEU (5.40) | 3.60\n"
+        "WYCOMBE (0.33) vs ARSENAL RESERVE (5.60) | 3.90\n"
+        "BARNET (4.00) vs LEICESTER (0.55) | 3.00\n"
+        "NOTTS COUNTY (0.80) vs BLACKPOOL (2.90) | 2.50\n"
+        "MANSFIELD (1.00) vs LEYTON ORIENT LONDON (2.40) | 2.30\n"
+        "INTER MILAN (0.70) vs LAZIO (3.10) | 2.60\n"
+        "SPORTING (0.16) vs ESTORIL (12.00) | 5.20"
+    )
+
+    raw_fixtures = st.text_area(
+        "Paste fixtures (Format: Home (HomeOdds) vs Away (AwayOdds) | DrawOdds — DrawOdds is optional)",
+        value=sample_paste,
+        height=230,
+    )
+
+    if st.button("Analyse Punters' Challenge fixtures", type="primary"):
+        try:
+            parsed_matches = parse_hollywood_lines(raw_fixtures, odds_format)
+            if not parsed_matches:
+                st.warning("Could not read any fixtures. Use format: TEAM A (0.70) vs TEAM B (3.10) | 2.60")
+            else:
+                analysed = [
+                    analyse_match(h, a, oh, od, oa)
+                    for (h, a, oh, od, oa) in parsed_matches
+                ]
+                display_results(pd.DataFrame(analysed))
+        except Exception as exc:
+            st.error(f"Could not analyse fixtures: {exc}")
+
+elif source == "The Odds API (Worldwide)":
+    st.markdown("Enter your API key in the box below. You can obtain one from [The Odds API](https://the-odds-api.com).")
+    api_key = st.text_input(
+        "The Odds API key",
+        type="password",
+        help="Your key is used only for this app session. Do not publish it in GitHub.",
+    )
+    if api_key:
+        try:
+            with st.spinner("Loading all worldwide football competitions..."):
+                sports = odds_api_sports(api_key)
+            soccer = [s for s in sports if s.get("group", "").lower() == "soccer" and s.get("active", True)]
+            soccer = sorted(soccer, key=lambda x: x.get("title", x["key"]))
+
+            if not soccer:
+                st.warning("The API returned no currently active soccer competitions. Try Screenshot Upload or Quick-Paste instead.")
+            else:
+                st.success(f"🌍 {len(soccer)} active soccer competitions available worldwide.")
+
+                countries = sorted({
+                    s["key"].split("_")[1].capitalize()
+                    for s in soccer
+                    if len(s["key"].split("_")) >= 3
+                })
+
+                col_f1, col_f2 = st.columns(2)
+                with col_f1:
+                    country_filter = st.multiselect(
+                        "Filter by Country / Region (optional)",
+                        countries,
+                        placeholder="All countries worldwide",
+                    )
+                filtered_soccer = [
+                    s for s in soccer
+                    if not country_filter
+                    or (len(s["key"].split("_")) >= 3 and s["key"].split("_")[1].capitalize() in country_filter)
+                ]
+
+                labels = {f"{s.get('title', s['key'])} ({s['key']})": s["key"] for s in filtered_soccer}
+
+                with col_f2:
+                    scan_mode = st.radio(
+                        "Selection mode",
+                        ["Multi-League Worldwide Scan (Combine leagues)", "Single Competition"],
+                        horizontal=True,
+                    )
+
+                if scan_mode.startswith("Multi-League"):
+                    default_picks = [
+                        lbl for lbl in labels.keys()
+                        if any(k in lbl for k in [
+                            "Primeira Liga", "League One", "EPL", "Championship",
+                            "Serie A", "La Liga", "Bundesliga", "Champions League"
+                        ])
+                    ][:6]
+                    chosen_labels = st.multiselect(
+                        "Select competitions to scan together (1 API credit per league)",
+                        list(labels.keys()),
+                        default=default_picks,
+                    )
+                else:
+                    single_choice = st.selectbox("Competition", list(labels.keys()))
+
