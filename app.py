@@ -398,7 +398,8 @@ elif source == "Hollywoodbets Quick-Paste (SA Odds)":
             st.error(f"Could not analyse fixtures: {exc}")
 
 elif source == "The Odds API (Worldwide)":
-    st.markdown("Enter your API key in the box below. You can obtain one from [The Odds API](https://the-odds-api.com).")
+    api_site = "https://the-odds-api" + ".com"
+    st.markdown(f"Enter your API key in the box below. You can obtain one from [The Odds API]({api_site}).")
     api_key = st.text_input(
         "The Odds API key",
         type="password",
@@ -459,4 +460,90 @@ elif source == "The Odds API (Worldwide)":
                     )
                 else:
                     single_choice = st.selectbox("Competition", list(labels.keys()))
+                    chosen_labels = [single_choice] if single_choice else []
 
+                region = st.selectbox("Bookmaker region", ["uk,eu", "uk", "eu", "au", "us", "uk,eu,au"])
+
+                if st.button("Fetch worldwide fixtures and analyse", type="primary"):
+                    if not chosen_labels:
+                        st.warning("Please select at least one competition.")
+                    else:
+                        analysed = []
+                        empty_leagues = []
+                        progress = st.progress(0)
+                        last_headers = {}
+
+                        for idx, lbl in enumerate(chosen_labels):
+                            s_key = labels[lbl]
+                            events, last_headers = odds_api_matches(api_key, s_key, region)
+                            rows = [r for r in (convert_odds_event(e) for e in events) if r]
+                            if not rows:
+                                empty_leagues.append(lbl)
+                            for r in rows:
+                                result = analyse_match(
+                                    r["Home team"],
+                                    r["Away team"],
+                                    r["Home odds"],
+                                    r["Draw odds"],
+                                    r["Away odds"],
+                                    competition=r["Competition"],
+                                    kickoff=r["Kick-off"],
+                                )
+                                analysed.append(result)
+                            progress.progress((idx + 1) / len(chosen_labels))
+
+                        rem = last_headers.get("x-requests-remaining")
+                        quota_note = f" · API credits remaining: {rem}" if rem else ""
+                        st.caption(
+                            f"Leagues scanned: {len(chosen_labels)} · Regions: {region} · "
+                            f"Matches returned: {len(analysed)}{quota_note}"
+                        )
+                        if empty_leagues:
+                            st.info(
+                                "No open 1X2 odds right now for: "
+                                + ", ".join(empty_leagues)
+                                + ". (Cup games & lower divisions can be uploaded via Screenshot or Quick-Paste.)"
+                            )
+                        if analysed:
+                            display_results(pd.DataFrame(analysed))
+                        else:
+                            st.warning("No matches with complete home/draw/away odds were returned.")
+        except requests.HTTPError as exc:
+            st.error(f"Odds API request failed: {exc}. Check your API key, plan and request quota.")
+        except requests.RequestException as exc:
+            st.error(f"Could not connect to the odds service: {exc}")
+        except Exception as exc:
+            st.error(f"Something went wrong: {exc}")
+    else:
+        st.info("Add an API key to load all worldwide competitions, or use Upload Fixture Screenshot / Quick-Paste in the sidebar.")
+
+else:
+    st.markdown("Upload a CSV containing team names and decimal odds. This mode works without an API key.")
+    sample = pd.DataFrame([
+        {"home_team": "Braga", "away_team": "Viseu", "home_odds": 1.40, "draw_odds": 4.60, "away_odds": 6.40},
+        {"home_team": "Sporting", "away_team": "Estoril", "home_odds": 1.16, "draw_odds": 6.20, "away_odds": 13.00},
+    ])
+    st.download_button(
+        "Download sample CSV template",
+        sample.to_csv(index=False).encode("utf-8"),
+        "fixtures_template.csv",
+        "text/csv",
+    )
+    uploaded = st.file_uploader("Choose your fixtures CSV", type=["csv"])
+    if uploaded is not None:
+        try:
+            df = pd.read_csv(uploaded)
+            st.write("Uploaded fixtures", df)
+            predictions = score_uploaded_rows(df)
+            display_results(predictions)
+        except Exception as exc:
+            st.error(f"Could not analyse this file: {exc}")
+
+with st.expander("How the predictions work"):
+    st.write(
+        "1. Decimal odds (or South African fractional odds + 1.00) are converted into implied probabilities.\n"
+        "2. The probabilities are normalised to remove the bookmaker overround.\n"
+        "3. A pair of Poisson expected-goal rates is fitted to the 1X2 probabilities.\n"
+        "4. The app ranks scorelines and Punters' Challenge winning margins (by 1, by 2, by 3+, or Draw) by probability.\n"
+        "5. The Banker is the most likely of home win, draw or away win according to the de-vigged market probabilities."
+    )
